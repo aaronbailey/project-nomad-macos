@@ -247,6 +247,25 @@ export class SystemService {
         ollamaGpuAccessible: false,
       }
 
+      // Detect platform (NOMAD_PLATFORM is set via compose env on both platforms)
+      const nomadPlatform = process.env.NOMAD_PLATFORM || (process.platform === 'darwin' ? 'darwin' : 'linux')
+
+      // Apple Silicon GPU detection — Ollama runs natively with Metal/MPS
+      if (nomadPlatform === 'darwin' && os.arch === 'arm64') {
+        graphics.controllers = [{
+          model: 'Apple Silicon GPU (Metal/MPS)',
+          vendor: 'Apple',
+          bus: '',
+          vram: 0, // Shared memory — not separately reportable
+          vramDynamic: true,
+        }]
+        gpuHealth = {
+          status: 'ok',
+          hasNvidiaRuntime: false,
+          ollamaGpuAccessible: true,
+        }
+      }
+
       // Query Docker API for host-level info (hostname, OS, GPU runtime)
       // si.osInfo() returns the container's info inside Docker, not the host's
       try {
@@ -262,34 +281,37 @@ export class SystemService {
           os.kernel = dockerInfo.KernelVersion
         }
 
-        // If si.graphics() returned no controllers (common inside Docker),
-        // fall back to nvidia runtime + nvidia-smi detection
-        if (!graphics.controllers || graphics.controllers.length === 0) {
-          const runtimes = dockerInfo.Runtimes || {}
-          if ('nvidia' in runtimes) {
-            gpuHealth.hasNvidiaRuntime = true
-            const nvidiaInfo = await this.getNvidiaSmiInfo()
-            if (Array.isArray(nvidiaInfo)) {
-              graphics.controllers = nvidiaInfo.map((gpu) => ({
-                model: gpu.model,
-                vendor: gpu.vendor,
-                bus: "",
-                vram: gpu.vram,
-                vramDynamic: false, // assume false here, we don't actually use this field for our purposes.
-              }))
-              gpuHealth.status = 'ok'
-              gpuHealth.ollamaGpuAccessible = true
-            } else if (nvidiaInfo === 'OLLAMA_NOT_FOUND') {
-              gpuHealth.status = 'ollama_not_installed'
-            } else {
-              gpuHealth.status = 'passthrough_failed'
-              logger.warn(`NVIDIA runtime detected but GPU passthrough failed: ${typeof nvidiaInfo === 'string' ? nvidiaInfo : JSON.stringify(nvidiaInfo)}`)
+        // Skip NVIDIA runtime detection on macOS (Ollama runs natively)
+        if (nomadPlatform !== 'darwin') {
+          // If si.graphics() returned no controllers (common inside Docker),
+          // fall back to nvidia runtime + nvidia-smi detection
+          if (!graphics.controllers || graphics.controllers.length === 0) {
+            const runtimes = dockerInfo.Runtimes || {}
+            if ('nvidia' in runtimes) {
+              gpuHealth.hasNvidiaRuntime = true
+              const nvidiaInfo = await this.getNvidiaSmiInfo()
+              if (Array.isArray(nvidiaInfo)) {
+                graphics.controllers = nvidiaInfo.map((gpu) => ({
+                  model: gpu.model,
+                  vendor: gpu.vendor,
+                  bus: "",
+                  vram: gpu.vram,
+                  vramDynamic: false, // assume false here, we don't actually use this field for our purposes.
+                }))
+                gpuHealth.status = 'ok'
+                gpuHealth.ollamaGpuAccessible = true
+              } else if (nvidiaInfo === 'OLLAMA_NOT_FOUND') {
+                gpuHealth.status = 'ollama_not_installed'
+              } else {
+                gpuHealth.status = 'passthrough_failed'
+                logger.warn(`NVIDIA runtime detected but GPU passthrough failed: ${typeof nvidiaInfo === 'string' ? nvidiaInfo : JSON.stringify(nvidiaInfo)}`)
+              }
             }
+          } else {
+            // si.graphics() returned controllers (host install, not Docker) — GPU is working
+            gpuHealth.status = 'ok'
+            gpuHealth.ollamaGpuAccessible = true
           }
-        } else {
-          // si.graphics() returned controllers (host install, not Docker) — GPU is working
-          gpuHealth.status = 'ok'
-          gpuHealth.ollamaGpuAccessible = true
         }
       } catch {
         // Docker info query failed, skip host-level enrichment
